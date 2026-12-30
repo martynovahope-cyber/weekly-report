@@ -986,6 +986,46 @@ function analyzeAll(){
     };
   }
 
+  // ── UGC за ролями (query 12302, колонки UGC з 08.12.2026) ──
+  // Треди й коментарі 11686 і пости 12011 включають редакцію (модератори й фантомні профілі). Якщо у файлі 12302
+  // є UGC-колонки за всі тижні, підміняємо в рядках 11686 і 12011 цифри на реальних користувачів, а редакцію
+  // кладемо в ed_mod_* / ed_phantom_*. Картки, тренди, drill-down і алерти далі рахують реальних.
+  // Якщо хоч одного тижня бракує або файл старого формату — нічого не підміняємо (тренд змішав би дві бази).
+  if(loaded.webroles && (loaded.ugc || loaded.active)){
+    const rkey = r => r.dimension+'|'+r.week_str+'|'+(r.app_name||'');
+    const rmap = {};
+    loaded.webroles.forEach(r=>{ if(r.real_threads!==undefined && r.real_threads!==null && r.real_threads!=='') rmap[rkey(r)] = r; });
+    const tops = [...(loaded.ugc||[]), ...(loaded.active||[])].filter(r=>!r.app_name);
+    const missing = [...new Set(tops.filter(r=>!rmap[rkey(r)]).map(r=>r.week_str))].sort();
+    D.ugcRoles = {missingWeeks: missing, applied: missing.length===0};
+    if(D.ugcRoles.applied){
+      const wowOf = (cur,prev) => n(prev)>0 ? Math.round((n(cur)-n(prev))/n(prev)*1000)/10 : '';
+      const pctOf = (u,w) => n(w)>0 ? Math.round(n(u)/n(w)*10000)/100 : 0;
+      const ed = (r,m,col) => { r['ed_mod_'+col] = n(m['mod_'+col]); r['ed_phantom_'+col] = n(m['phantom_'+col]); r['ed_'+col] = n(m['mod_'+col])+n(m['phantom_'+col]); };
+      (loaded.ugc||[]).forEach(r=>{
+        const m = rmap[rkey(r)];
+        if(!m) return;
+        [['commentators','commentators','commentators_wow_pct'],['total_comments','comments','comments_wow_pct'],
+         ['thread_authors','thread_authors','thread_authors_wow_pct'],['threads_created','threads','threads_wow_pct']].forEach(([f,src,w])=>{
+          r[f] = m['real_'+src]; r[f+'_prev'] = m['real_'+src+'_prev']; r[w] = wowOf(m['real_'+src], m['real_'+src+'_prev']);
+          ed(r,m,src);
+        });
+      });
+      (loaded.active||[]).forEach(r=>{
+        const m = rmap[rkey(r)];
+        if(!m) return;
+        [['post','post_authors'],['thread','thread_authors']].forEach(([cat,src])=>{
+          r[cat+'_users'] = m['real_'+src]; r[cat+'_users_prev'] = m['real_'+src+'_prev'];
+          r[cat+'_pct'] = pctOf(r[cat+'_users'], r.waus); r[cat+'_pct_prev'] = pctOf(r[cat+'_users_prev'], r.waus_prev);
+          r[cat+'_wow_pp'] = Math.round((r[cat+'_pct']-r[cat+'_pct_prev'])*100)/100;
+          ed(r,m,src);
+        });
+        r.post_total = m.real_posts; r.post_total_prev = m.real_posts_prev; r.post_total_wow_pct = wowOf(m.real_posts, m.real_posts_prev);
+        ed(r,m,'posts');
+      });
+    }
+  }
+
   // ── UGC ──
   if(loaded.ugc){
     const rows = loaded.ugc;
@@ -1088,6 +1128,7 @@ function analyzeAll(){
           r.liking_users = m.real_liking_users;
           r.disliking_users = m.real_disliking_users;
           r.mod_liking_users = m.mod_liking_users;
+          if(m.phantom_likes_total!==undefined){ r.phantom_likes_total = m.phantom_likes_total; r.phantom_dislikes_total = m.phantom_dislikes_total; }
         });
       }
     }
@@ -2402,6 +2443,7 @@ function renderReport(D){
       });
       html += '</div>';
     });
+    if(D.ugcRoles && D.ugcRoles.applied) html += '<div style="font-size:10px;color:#9ca3af;margin-top:4px">Thread authors і Post authors — лише реальні користувачі, без модераторів і фантомних профілів (query 12302, ClickHouse). Решта рядків і загальний % залученої аудиторії — з query 12011, разом із редакцією.</div>';
     html += '</div>';
   }
 
@@ -2453,6 +2495,29 @@ function renderReport(D){
       });
       html += '</div>';
     });
+    if(D.ugcRoles && D.ugcRoles.applied){
+      // редакція (модератори й фантомні профілі): лише те, що опубліковано через сайт і апки; адмінка подій не шле
+      const edRows = [
+        {lbl:'Коментарі', src:'ugc', col:'comments'},
+        {lbl:'Пости', src:'active', col:'posts'},
+        {lbl:'Треди', src:'ugc', col:'threads'},
+      ];
+      html += '<div style="margin-top:10px;padding-top:8px;border-top:1px dashed #374151">';
+      html += '<div style="font-size:10px;color:#9ca3af;margin-bottom:6px">Редакція (через сайт і апки) — щонайменше; не входить у цифри вище. Модератори · фантоми</div>';
+      edRows.forEach(er=>{
+        html += '<div style="display:grid;grid-template-columns:120px repeat(4,1fr);gap:8px;margin-bottom:4px">';
+        html += `<div style="display:flex;align-items:center;font-size:10px;color:#9ca3af">${er.lbl}</div>`;
+        gcArr.forEach(([dim,lbl])=>{
+          const srcD=er.src==='active'?D.active:D.ugc, r=(srcD&&srcD[dim])||{};
+          const tot=n(r['ed_'+er.col]), md=n(r['ed_mod_'+er.col]), ph=n(r['ed_phantom_'+er.col]);
+          html += `<div style="text-align:center;font-family:monospace;font-size:11px;color:${tot?'#d1d5db':'#4b5563'}" title="Модератори ${fmtBig(md)} · фантоми ${fmtBig(ph)}">${tot?`${fmtBig(tot)} <span style="color:#6b7280">(${fmtBig(md)} · ${fmtBig(ph)})</span>`:'0'}</div>`;
+        });
+        html += '</div>';
+      });
+      html += '</div>';
+      html += '<div style="font-size:10px;color:#9ca3af;margin-top:6px">Коментарі, пости й треди та їхні автори — лише реальні користувачі, без модераторів (moderator_*) і фантомних профілів (phantom_profile); query 12302. Ролі — поточний стан: колишні редактори у старих тижнях рахуються як реальні. Подію без user_id віднесено до ролі за іншими акаунтами того ж пристрою; якщо не знайдено — рахується як реальний користувач. Пости й треди з адмінки подій не мають, тож редакція — нижня межа.</div>';
+    }
+    if(D.ugcRoles && !D.ugcRoles.applied) html += `<div style="font-size:10px;color:#fbbf24;margin-top:6px">Коментарі, пости й треди показано разом із редакцією (модератори й фантомні профілі): у файлі query 12302 бракує UGC-колонок за тижні ${D.ugcRoles.missingWeeks.join(', ')} (старий формат CSV або файл не завантажено).</div>`;
     html += '<div style="font-size:10px;color:#9ca3af;margin-top:4px">* Threads created via in-app navigation</div>';
     html += '</div>';
     // Blog conversion × 4
@@ -2500,7 +2565,7 @@ function renderReport(D){
       const row=(name,a,b)=>`<div style="display:grid;grid-template-columns:minmax(0,1fr) 94px 94px;align-items:baseline;padding:5px 0;border-bottom:1px solid #1e2130;font-size:12px">
           <span style="color:#9ca3af">${name}</span><span style="text-align:right">${a}</span><span style="text-align:right">${b}</span>
         </div>`;
-      html += `<div class="card"><div class="ct" style="color:${color};display:flex;justify-content:space-between;align-items:center">${lbl}${webReal?'<span style="background:#1e2a44;color:#93c5fd;font-size:10px;font-weight:500;padding:1px 6px;border-radius:6px;letter-spacing:0;text-transform:none" title="Без акаунтів із роллю moderator_*">реальні</span>':''}</div>`;
+      html += `<div class="card"><div class="ct" style="color:${color};display:flex;justify-content:space-between;align-items:center">${lbl}${webReal?`<span style="background:#1e2a44;color:#93c5fd;font-size:10px;font-weight:500;padding:1px 6px;border-radius:6px;letter-spacing:0;text-transform:none" title="Без модераторів (moderator_*)${r.phantom_likes_total!==undefined?' і фантомних профілів (phantom_profile)':''}">реальні</span>`:''}</div>`;
       html += `<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-bottom:10px">${hero('Likes','likes_total','likes_wow_pct','likes')}${hero('Dislikes','dislikes_total','dislikes_wow_pct','dislikes')}</div>`;
       if(rs){
         html += `<div style="display:flex;height:6px;border-radius:3px;overflow:hidden;gap:1px;margin-bottom:3px" title="Частки лайків за типом контенту">
@@ -2528,12 +2593,13 @@ function renderReport(D){
             <div style="font-size:11px;color:#9ca3af;margin-bottom:4px">Модератори (${fmtBig(n(r.mod_liking_users))} пристроїв), не входять у цифри вище</div>
             <div style="padding:2px 0 4px;font-family:monospace;font-size:12px;color:#d1d5db"><span class="drill-trigger" onclick="openDrill('Likes модераторів','${lbl}', ${apps}, 'mod_likes_total', {wowField:'mod_likes_wow_pct'})">👍 ${fmtBig(n(r.mod_likes_total))} ${wowTxt(r.mod_likes_wow_pct)}</span> · <span class="drill-trigger" onclick="openDrill('Dislikes модераторів','${lbl}', ${apps}, 'mod_dislikes_total', {wowField:'mod_dislikes_wow_pct'})">👎 ${fmtBig(n(r.mod_dislikes_total))} ${wowTxt(r.mod_dislikes_wow_pct)}</span></div>
             ${modLine('Пости','mod_likes_posts','mod_dislikes_posts')}${modLine('Коментарі','mod_likes_comments','mod_dislikes_comments')}${modLine('Треди','mod_likes_threads','mod_dislikes_threads')}
+            ${r.phantom_likes_total!==undefined?`<div style="font-size:11px;color:#9ca3af;margin-top:6px">Фантомні профілі, теж не входять: <span style="font-family:monospace;color:#d1d5db">👍 ${fmtBig(n(r.phantom_likes_total))} · 👎 ${fmtBig(n(r.phantom_dislikes_total))}</span></div>`:''}
           </div>`;
       }
       html += '</div>';
     });
     html += '</div>';
-    if(D.webRoles && D.webRoles.applied) html += '<div style="font-size:10px;color:#9ca3af;margin-bottom:12px">Web: лайки й дизлайки лише реальних користувачів, без акаунтів із роллю moderator_*. Ролі — поточний стан: колишні редактори у старих тижнях рахуються як реальні.</div>';
+    if(D.webRoles && D.webRoles.applied) html += `<div style="font-size:10px;color:#9ca3af;margin-bottom:12px">Web: лайки й дизлайки лише реальних користувачів, без акаунтів із роллю moderator_*${D.react.web&&D.react.web.phantom_likes_total!==undefined?' і фантомних профілів (phantom_profile, з 08.12.2026)':''}. Ролі — поточний стан: колишні редактори у старих тижнях рахуються як реальні.</div>`;
     if(D.webRoles && !D.webRoles.applied) html += `<div style="font-size:10px;color:#fbbf24;margin-bottom:12px">Web: розділення на реальних користувачів і модераторів не застосовано, бо у файлі query 12302 бракує тижнів: ${D.webRoles.missingWeeks.join(', ')}. Web показано разом із модераторами.</div>`;
     // Row 1c: голосування по дименшнах — Content-опитування + Хто переможе? в одній картці на Clubs/Flagman/League/Web
     html += '<div class="g4">';
